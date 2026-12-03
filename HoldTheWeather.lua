@@ -51,7 +51,9 @@ HW.secrecy = {}         -- aura secrecy per Nova rank
 HW.castSecrecy = {}     -- cast secrecy per spell
 HW.modes = { nova = "cast", blizzard = "cast" }
 HW.restricted = nil
-local gen = 0
+local gen, previewGeneration = 0, 0
+local castUntil, auraRank
+local novaHiddenUntil, channelHidden = 0, false
 
 local function now() return C.Clock() end
 local function call(fn, ...)
@@ -86,10 +88,8 @@ function HW.EvaluateModes()
     HW.castSecrecy[id] = type(c) == "number" and c or nil
     if HW.castSecrecy[id] ~= 1 then blizzOK = true end
   end
-  -- hidden events this session and no plain Blizzard channel since: the client is hiding the player's casts
-  if HW.hiddenEvents > 0 and HW.plainBlizzard == 0 then blizzOK = false end
-  HW.modes.blizzard = blizzOK and "cast" or "none"
-  HW.modes.nova = auraOK and "aura" or ((novaCastOK and not (HW.hiddenEvents > 0 and HW.plainBlizzard == 0)) and "cast" or "none")
+  HW.modes.blizzard = blizzOK and not channelHidden and "cast" or "none"
+  HW.modes.nova = auraOK and "aura" or (novaCastOK and now() >= novaHiddenUntil and "cast" or "none")
   return HW.modes
 end
 
@@ -122,35 +122,49 @@ end
 function HW.ReadTargetAura()
   if HW.modes.nova ~= "aura" then return false end
   if UnitExists and not UnitExists("target") then return false end
-  local found
+  local observedRankReadable = false
   for id in pairs(HW.NOVA) do
-    local ok, a = pcall(C_UnitAuras.GetUnitAuraBySpellID, "target", id)
-    if ok and not C.IsSecret(a) and type(a) == "table" then found = a; break end
+    local aura, readable = FS.ReadAura("target", id)
+    if id == auraRank then observedRankReadable = readable and not aura end
+    if aura and C.Safe(aura.sourceUnit) == "player" then
+      local expiration = FS.AuraField(aura, "expirationTime")
+      if expiration and expiration > now() then
+        if HW.novaUntil ~= expiration then schedule(expiration) end
+        HW.novaUntil, HW.novaSource = expiration, "aura"
+        HW.auraOnTarget, auraRank = true, id
+        return true
+      end
+    end
   end
-  if found then
-    local okE, exp = pcall(function() return found.expirationTime end)
-    exp = okE and C.SafeNumber(exp) or nil
-    HW.auraOnTarget = true
-    if exp and exp > 0 then HW.novaUntil, HW.novaSource = exp, "aura"; schedule(exp) end
-  elseif HW.auraOnTarget then
-    -- the root was on the target and is gone (ran out or broke): the window is over
-    HW.auraOnTarget = false
-    HW.novaUntil, HW.novaSource = now(), "aura"
+  if HW.auraOnTarget and observedRankReadable then
+    HW.auraOnTarget, auraRank = false, nil
+    HW.novaUntil, HW.novaSource, castUntil = nil, nil, nil
   end
   return true
 end
 
 function HW.OnNova()
-  HW.novaUntil, HW.novaSource = now() + HW.NOVA_SECONDS, "cast"
-  HW.auraOnTarget = false
-  schedule(HW.novaUntil)
+  novaHiddenUntil = 0
+  HW.EvaluateModes()
+  castUntil = now() + HW.NOVA_SECONDS
+  HW.novaUntil, HW.novaSource = castUntil, "cast"
+  HW.auraOnTarget, auraRank = false, nil
+  schedule(castUntil)
   HW.ReadTargetAura()
 end
 
 -- ---------- events ----------
-local function hidden()
+local function hidden(channel)
   HW.hiddenEvents = HW.hiddenEvents + 1
   local before = HW.CanWarn()
+  if channel then
+    channelHidden, HW.channeling = true, false
+  else
+    novaHiddenUntil = now() + HW.NOVA_SECONDS
+    castUntil = nil
+    if HW.novaSource == "cast" then HW.novaUntil, HW.novaSource = nil, nil end
+    C_Timer.After(HW.NOVA_SECONDS, function() HW.EvaluateModes(); HW.Update() end)
+  end
   HW.EvaluateModes()
   if before and not HW.CanWarn() and not HW.toldHidden then
     HW.toldHidden = true
@@ -167,14 +181,13 @@ end
 
 function HW.OnChannelStart(unit, _, spellID)
   if unit ~= "player" then return end
-  if C.IsSecret(spellID) then return hidden() end
-  if HW.BLIZZARD[spellID] then
-    HW.plainBlizzard = HW.plainBlizzard + 1
-    if HW.modes.blizzard == "none" or HW.modes.nova == "none" then HW.EvaluateModes() end
-    HW.channeling = true
-    HW.ReadTargetAura()
-    HW.Update()
-  end
+  if C.IsSecret(spellID) then return hidden(true) end
+  channelHidden = false
+  HW.channeling = HW.BLIZZARD[spellID] ~= nil
+  if HW.channeling then HW.plainBlizzard = HW.plainBlizzard + 1 end
+  HW.EvaluateModes()
+  HW.ReadTargetAura()
+  HW.Update()
 end
 
 function HW.OnChannelStop(unit, _, spellID)
@@ -189,8 +202,13 @@ function HW.OnAura(unit)
 end
 
 function HW.OnTargetChanged()
-  HW.auraOnTarget = false
-  if HW.ReadTargetAura() then HW.Update() end
+  HW.auraOnTarget, auraRank = false, nil
+  if HW.novaSource == "aura" then
+    HW.novaUntil, HW.novaSource = castUntil, castUntil and "cast" or nil
+    if castUntil then schedule(castUntil) end
+  end
+  HW.ReadTargetAura()
+  HW.Update()
 end
 
 -- ---------- the one warning ----------
@@ -241,7 +259,11 @@ function HW.Test()
   if C.InCombat() then Core.Print(L["The preview only runs out of combat."]); return false end
   HW.preview = true
   HW.Update()
-  C_Timer.After(HW.PREVIEW_SECONDS, function() HW.preview = false; HW.Update() end)
+  previewGeneration = previewGeneration + 1
+  local activePreview = previewGeneration
+  C_Timer.After(HW.PREVIEW_SECONDS, function()
+    if activePreview == previewGeneration then HW.preview = false; HW.Update() end
+  end)
   return true
 end
 
@@ -295,8 +317,8 @@ local function refresh() HW.CheckKnown(); HW.EvaluateModes(); HW.Update() end
 local handlers = {
   PLAYER_LOGIN = refresh,
   SPELLS_CHANGED = refresh,
-  PLAYER_REGEN_DISABLED = function() HW.EvaluateModes(); HW.Update() end,
-  PLAYER_REGEN_ENABLED = refresh,
+  PLAYER_REGEN_DISABLED = function() HW.preview = false; HW.EvaluateModes(); HW.Update() end,
+  PLAYER_REGEN_ENABLED = function() channelHidden, HW.channeling = false, false; refresh() end,
   PLAYER_TARGET_CHANGED = HW.OnTargetChanged,
   UNIT_SPELLCAST_SUCCEEDED = HW.OnSpellcast,
   UNIT_SPELLCAST_CHANNEL_START = HW.OnChannelStart,
