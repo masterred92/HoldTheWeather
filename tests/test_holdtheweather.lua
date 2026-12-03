@@ -60,7 +60,10 @@ reset()
 S.never[NOVA] = true; W.target = "mob"
 W.fire("PLAYER_LOGIN"); fight()
 check(HW.modes.nova == "aura", "never-secret Nova aura: aura mode")
-S.cast(NOVA); S.unitGain("target", NOVA, 0, 6)
+S.cast(NOVA)
+local ownNova = S.unitGain("target", NOVA, 0, 6)
+ownNova.sourceUnit = "player"
+W.fire("UNIT_AURA", "target", S.payload())
 check(HW.novaSource == "aura" and math.abs(HW.novaUntil - (W.clock + 6)) < 0.01, "aura expiry replaces the 8 s timer")
 S.channelStart(BLIZZ)
 check(HW.warning, "warning in aura mode")
@@ -129,4 +132,25 @@ S.channelStop(BLIZZ)
 local src = io.open("HoldTheWeather.lua"):read("*a")
 check(not src:find("CastSpell") and not src:find("TargetUnit") and not src:find("MoveForward") and not src:find("SpellStopCasting"),
   "no cast, target or movement calls")
+
+-- Confirmed aura ownership, visibility changes, and overlapping preview timeouts.
+reset(); S.restrictions = false; W.target = "mob"; W.fire("PLAYER_TARGET_CHANGED")
+local foreignNova = S.unitGain("target", NOVA, 0, 6)
+foreignNova.sourceUnit = "party1"
+W.fire("UNIT_AURA", "target", S.payload())
+S.channelStart(BLIZZ)
+check(not HW.warning, "another player's Frost Nova must not trigger an own-Nova warning")
+S.channelStop(BLIZZ)
+
+reset(); S.channelStart(BLIZZ); S.channelStop(BLIZZ)
+S.castSecretInCombat = true; fight(); S.cast(NOVA)
+check(not HW.CanWarn(), "a prior readable Blizzard does not establish visibility of this Nova")
+W.advance(HW.NOVA_SECONDS + 0.1)
+check(HW.CanWarn(), "unidentified Nova uncertainty expires after a full Nova window")
+
+reset()
+HW.Test(); W.advance(2); HW.Test(); W.advance(2.1)
+check(HW.preview, "an older timer does not end the newer preview")
+W.advance(2)
+check(not HW.preview, "the newer preview expires on its own timer")
 W.done("HoldTheWeather")

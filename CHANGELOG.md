@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Verify Frost Nova ownership before using its target aura, clear unverified cast state when spell events become hidden, and keep repeated previews independent.
+
 ## 1.0.1 (Nov 20, 2026)
 
 - Layout fixes (FrostSuite-1.0 r4, shared by the suite): a status too long to sit beside the title moves to its own line instead of running into it, and box heights fit their text.
